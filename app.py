@@ -41,6 +41,61 @@ def fmt_minutes(minutes):
     minutes = max(0, int(round(minutes)))
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
+def parse_clock_minutes(value):
+    """Parse punch/shift clock values such as 18:31:57, 06:30PM or 22:00PM."""
+    s = clean(value).upper().replace(" ", "")
+    if not s or s in {"-", "00:00", "00:00:00"}:
+        return None
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?(AM|PM)?$", s)
+    if not m:
+        return None
+    hour, minute, second = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    suffix = m.group(4)
+    if suffix and 1 <= hour <= 12:
+        hour = hour % 12 + (12 if suffix == "PM" else 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    return hour * 60 + minute + second / 60
+
+def parse_shift_range(value):
+    """Return start/end minutes for displayed shifts, including overnight shifts."""
+    s = clean(value).upper().replace(" ", "")
+    if not s or s in {"NS", "WO", "OFF", "HOLIDAY", "A"}:
+        return None
+    parts = re.split(r"[-–—]", s)
+    if len(parts) != 2:
+        return None
+    def endpoint(token):
+        if re.fullmatch(r"\d{1,2}", token):
+            h = int(token)
+            return h * 60 if 0 <= h <= 23 else None
+        return parse_clock_minutes(token)
+    start, end = endpoint(parts[0]), endpoint(parts[1])
+    if start is None or end is None:
+        return None
+    if end <= start:
+        end += 24 * 60
+    return start, end
+
+def calculate_shift_deviations(shift, in_time, out_time, status):
+    """Calculate late entry and early exit from the displayed shift boundaries."""
+    if clean(status).upper() not in {"P", "PRESENT", "½P", "1/2P", "HP"}:
+        return 0, 0
+    shift_range = parse_shift_range(shift)
+    punch_in = parse_clock_minutes(in_time)
+    punch_out = parse_clock_minutes(out_time)
+    if shift_range is None or punch_in is None or punch_out is None:
+        return 0, 0
+    start, end = shift_range
+    if end >= 24 * 60:
+        if punch_in < start - 12 * 60:
+            punch_in += 24 * 60
+        if punch_out < start:
+            punch_out += 24 * 60
+    late = max(0, punch_in - start)
+    early = max(0, end - punch_out)
+    return int(round(late)), int(round(early))
+
 def parse_day_header(value, report_month=None):
     s = clean(value)
     m = re.match(r"^(\d{1,2})[-/ ]([A-Za-z]{3})$", s)
@@ -125,8 +180,9 @@ def parse_sheet(df, sheet_name):
             shift = clean(get_cell("shift", col))
             in_time = clean(get_cell("in time", col))
             out_time = clean(get_cell("out time", col))
-            late = parse_duration(get_cell("late by", col))
-            early = parse_duration(get_cell("early by", col))
+            # Recalculate against the displayed shift and actual punch times.
+            # The workbook's Late By / Early By values may use another shift rule.
+            late, early = calculate_shift_deviations(shift, in_time, out_time, status)
             work = parse_duration(get_cell("t duration", col))
             ot = parse_duration(get_cell("total ot", col))
             employee_rows.append({

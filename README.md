@@ -23,7 +23,7 @@ streamlit run app.py
 ## Features
 
 - Reads employee blocks from the Monthly Detailed Attendance Report format.
-- Uses each day's assigned shift, in-time, out-time, Late By, Early By, T Duration, overtime and status.
+- Uses each day's assigned shift, in-time and out-time to recalculate late entry and early exit; reads T Duration and overtime from the workbook.
 - Overall totals: present, absent, weekly off, leave/holiday, working time, late records/time, early-exit records/time and overtime.
 - Employee-wise attendance and working-time summary.
 - Date, employee, and status filters.
@@ -32,6 +32,6 @@ streamlit run app.py
 
 ## Calculation note
 
-Late By and Early By are read from the corresponding rows in the uploaded attendance workbook. This is intentional: the attendance system has already applied its configured shift rules, including overnight shifts and any grace-period rules. The dashboard displays the shift assigned to each date beside those values.
+Late By and Early By are recalculated from the displayed shift and actual punch times. For a 10:30-18:30 shift, a 10:40 punch-in is 10 minutes late and an 18:00 punch-out is 30 minutes early. An 18:31 punch-out is not early. Overnight shifts are supported. The workbook's own Late By and Early By rows are intentionally ignored because they may use different configured shift boundaries.
 
 Status codes are preserved from the source workbook. Common codes counted are P (present), A (absent), WO/WOA (weekly off), L/CL/SL/EL (leave), and H/HO (holiday). If your organisation uses other codes, they remain visible in the daily register but are not automatically assigned to one of those categories.
