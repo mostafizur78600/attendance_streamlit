@@ -31,3 +31,37 @@ All arithmetic is in exact seconds, and durations display HH:MM:SS (hours may ex
 ## Tests
 Run `python -m unittest -v test_engine.py`. To verify a real report:
 `python verify_workbook.py "Monthly_DetailedReportForEmployee.xlsx"`
+
+## Compatibility fix for silent exits on Windows
+
+Use Python 3.12 (64-bit recommended) in a new virtual environment, and install
+the requirements. Do not reuse an environment suspected of having incompatible
+native packages. On PowerShell:
+
+    py -3.12 -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install --upgrade pip
+    python -m pip install -r requirements.txt
+    python -m pip check
+    python -X faulthandler -m streamlit run app.py --server.address=127.0.0.1 --server.headless=true --server.fileWatcherType=none
+
+Open http://localhost:8501. Keep this terminal open. Alternatively, run
+`run_windows.ps1` from the activated environment.
+
+Excel parsing uses a separate Python process with fault handling enabled.
+A failed worker's exit code and traceback (if available) are shown in the app,
+rather than terminating the server. Repeated filter changes reuse parsed data
+in session state without using Streamlit's data-cache serializer.
+Compatibility mode is enabled by default: paginated HTML tables and progress
+bars instead of Arrow-backed dataframes and charts. Enable interactive tables
+and charts only after verifying the app works normally. CSV downloads always
+contain the entire selected dataset.
+
+To diagnose independently of Streamlit:
+    python -X faulthandler verify_workbook.py "Monthly_DetailedReportForEmployee.xlsx"
+
+If the Streamlit process itself terminates, record its PowerShell exit code
+immediately with `$LASTEXITCODE` and share the console output, Python version
+(`python --version`) and package list (`python -m pip freeze`).
+
+The exact cause of the original silent exit was not reproduced on Linux.
