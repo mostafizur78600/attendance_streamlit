@@ -1,173 +1,433 @@
-import hashlib
-import faulthandler
-faulthandler.enable()
+import re
+from datetime import datetime, date, time, timedelta
+from io import BytesIO
+
 import pandas as pd
 import streamlit as st
-from engine import apply_thresholds, summarize, employee_summary, daily_view
-from safe_loader import read_workbook
 
 st.set_page_config(page_title="Attendance Analyzer", page_icon="🕒", layout="wide")
 
-def read_file(upload):
-    content = upload.getvalue()
-    identity = (upload.name, hashlib.sha256(content).hexdigest())
-    if st.session_state.get("parsed_workbook_id") != identity:
-        with st.spinner("Reading attendance workbook..."):
-            print("[Attendance] Starting isolated workbook reader", flush=True)
-            data = read_workbook(content, upload.name)
-            st.session_state["parsed_workbook"] = data
-            st.session_state["parsed_workbook_id"] = identity
-            print(f"[Attendance] Loaded {len(data)} records", flush=True)
-    return st.session_state["parsed_workbook"]
+LABELS = {"shift", "in time", "out time", "late by", "early by", "total ot", "t duration", "status"}
 
-def safe_table(view, key, styler=None):
-    if interactive:
-        st.dataframe(styler(view) if styler else view, use_container_width=True, hide_index=True)
-        return
-    page_size = 100
-    pages = max(1, (len(view) + page_size - 1) // page_size)
-    page = 1
-    if pages > 1:
-        page = st.number_input("Page (" + str(pages) + " total)", min_value=1,
-                               max_value=pages, value=1, key=f"page_{key}")
-    part = view.iloc[(page-1)*page_size:page*page_size]
-    html = styler(part).hide(axis="index").to_html() if styler else part.to_html(index=False, escape=True)
-    st.markdown('<div style="overflow-x:auto;max-height:600px;overflow-y:auto">' + html + '</div>', unsafe_allow_html=True)
-    if pages > 1:
-        st.caption(f"Showing {(page-1)*page_size+1}–{min(page*page_size,len(view))} of {len(view)} records. Downloads contain all filtered records.")
+def clean(v):
+    if pd.isna(v):
+        return ""
+    return str(v).strip()
 
-def metrics(summary, keys, cols=4):
-    for i in range(0,len(keys),cols):
-        slots = st.columns(cols)
-        for slot, key in zip(slots,keys[i:i+cols]):
-            slot.metric(key, summary[key])
+def parse_duration(value):
+    """Convert Excel time/duration/text such as 07:45 or 00:22:13 into minutes."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return 0
+    if isinstance(value, timedelta):
+        return int(value.total_seconds() // 60)
+    if isinstance(value, (datetime, time)):
+        return value.hour * 60 + value.minute
+    if isinstance(value, (int, float)):
+        # Excel time fraction
+        if 0 <= value < 1:
+            return int(round(value * 24 * 60))
+        return int(round(value))
+    s = str(value).strip()
+    if not s or s in {"-", "00:00", "00:00:00"}:
+        return 0
+    m = re.match(r"^(-?)(\d{1,3}):(\d{2})(?::(\d{2}))?$", s)
+    if not m:
+        return 0
+    sign = -1 if m.group(1) else 1
+    h, minute, sec = int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
+    return sign * (h * 60 + minute + sec / 60)
 
-def csv_bytes(df):
-    return df.to_csv(index=False).encode("utf-8-sig")
+def fmt_minutes(minutes):
+    minutes = max(0, int(round(minutes)))
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
-def render_daily(df, key):
-    view = daily_view(df)
-    def style_row(row):
-        styles = [""]*len(row)
-        for key, flag, css in [
-            ("Late By",row["Late Record"],"background-color:#fee2e2;color:#991b1b"),
-            ("Early By",row["Early Record"],"background-color:#ffedd5;color:#9a3412"),
-            ("Difference (Actual - Excel)",row["Duration Discrepancy"],"background-color:#fef3c7;color:#92400e"),
-            ("Review",bool(row["Review"]),"background-color:#fef3c7;color:#92400e"),
-        ]:
-            if flag:
-                styles[row.index.get_loc(key)] = css
-        return styles
-    safe_table(view,key, lambda part: part.style.format(escape="html").apply(style_row,axis=1))
-    return view
+def parse_clock_minutes(value):
+    """Parse punch/shift clock values such as 18:31:57, 06:30PM or 22:00PM."""
+    s = clean(value).upper().replace(" ", "")
+    if not s or s in {"-", "00:00", "00:00:00"}:
+        return None
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?(AM|PM)?$", s)
+    if not m:
+        return None
+    hour, minute, second = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    suffix = m.group(4)
+    if suffix and 1 <= hour <= 12:
+        hour = hour % 12 + (12 if suffix == "PM" else 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    return hour * 60 + minute + second / 60
 
-STATUS_KEYS = ["Present","Half Present","Absent","Weekly Off","Weekly Off Present","Leave","Holiday","Other Status"]
-TIME_KEYS = ["Actual Working Time","Excel Working Time","Comparable Difference","Extra After Shift",
-             "Late Records","Total Late","Early Exit Records","Total Early Exit",
-             "Excel Overtime","Missing Punch Days","Unknown Working Days","Duration Discrepancies"]
+def parse_shift_range(value):
+    """Return start/end minutes for displayed shifts, including overnight shifts."""
+    s = clean(value).upper().replace(" ", "")
+    if not s or s in {"NS", "WO", "OFF", "HOLIDAY", "A"}:
+        return None
+    parts = re.split(r"[-–—]", s)
+    if len(parts) != 2:
+        return None
+    def endpoint(token):
+        if re.fullmatch(r"\d{1,2}", token):
+            h = int(token)
+            return h * 60 if 0 <= h <= 23 else None
+        return parse_clock_minutes(token)
+    start, end = endpoint(parts[0]), endpoint(parts[1])
+    if start is None or end is None:
+        return None
+    if end <= start:
+        end += 24 * 60
+    return start, end
 
-st.title("Attendance Analysis Dashboard")
-st.caption("Upload the Monthly Detailed Attendance Report. Actual working time is elapsed punch-to-punch time, with no automatic lunch-break deductions.")
-upload = st.file_uploader("Upload attendance Excel file",type=["xlsx","xls"])
-if upload is None:
-    st.session_state.pop("parsed_workbook", None)
-    st.session_state.pop("parsed_workbook_id", None)
-    st.info("Upload a workbook to view employee-wise and overall attendance records.")
+def calculate_working_minutes(in_time, out_time):
+    """Actual elapsed punch time, without automatic break deductions."""
+    start = parse_clock_minutes(in_time)
+    end = parse_clock_minutes(out_time)
+    if start is None or end is None:
+        return 0
+    return (end - start) % (24 * 60)
+
+
+def calculate_expected_minutes(shift, status):
+    """Scheduled hours, excluding weekly offs, holidays and leave."""
+    if clean(status).upper() in {"WO", "WOA", "WOP", "L", "LEAVE", "CL", "SL", "EL", "H", "HO", "HOLIDAY"}:
+        return 0
+    bounds = parse_shift_range(shift)
+    return bounds[1] - bounds[0] if bounds else 0
+
+
+def calculate_shift_deviations(shift, in_time, out_time, status):
+    """Calculate late entry and early exit from the displayed shift boundaries."""
+    if clean(status).upper() not in {"P", "PRESENT", "½P", "1/2P", "HP"}:
+        return 0, 0
+    shift_range = parse_shift_range(shift)
+    punch_in = parse_clock_minutes(in_time)
+    punch_out = parse_clock_minutes(out_time)
+    if shift_range is None or punch_in is None or punch_out is None:
+        return 0, 0
+    start, end = shift_range
+    if end >= 24 * 60:
+        if punch_in < start - 12 * 60:
+            punch_in += 24 * 60
+        if punch_out < start:
+            punch_out += 24 * 60
+    late = max(0, punch_in - start)
+    early = max(0, end - punch_out)
+    return int(round(late)), int(round(early))
+
+def parse_day_header(value, report_month=None):
+    s = clean(value)
+    m = re.match(r"^(\d{1,2})[-/ ]([A-Za-z]{3})$", s)
+    if not m:
+        return None
+    day = int(m.group(1))
+    if report_month:
+        try:
+            return date(report_month.year, report_month.month, day)
+        except ValueError:
+            return None
+    return day
+
+def detect_report_month(df):
+    for _, row in df.iterrows():
+        for v in row:
+            s = clean(v)
+            m = re.search(r"(\d{1,2}[-/][A-Za-z]{3}[-/]\d{4})", s)
+            if m:
+                try:
+                    return datetime.strptime(m.group(1).replace("/", "-"), "%d-%b-%Y").date()
+                except ValueError:
+                    pass
+    return None
+
+def parse_sheet(df, sheet_name):
+    df = df.copy()
+    df = df.where(pd.notna(df), None)
+    month_start = detect_report_month(df)
+    records, summaries = [], []
+    nrows, ncols = df.shape
+
+    for r in range(nrows):
+        row = [clean(x) for x in df.iloc[r].tolist()]
+        # EmployeeCode row is the anchor for each employee block.
+        code_col = next((i for i, v in enumerate(row) if v.lower().startswith("employeecode")), None)
+        if code_col is None:
+            continue
+        code = next((clean(df.iat[r, c]) for c in range(code_col + 1, ncols)
+                     if clean(df.iat[r, c]) and not clean(df.iat[r, c]).lower().startswith("employeename")), "")
+        name_col = next((i for i, v in enumerate(row) if v.lower().startswith("employeename")), None)
+        name = ""
+        if name_col is not None:
+            name = next((clean(df.iat[r, c]) for c in range(name_col + 1, ncols) if clean(df.iat[r, c])), "")
+
+        # Day header is normally the next row. Find date-like cells across it.
+        day_row = r + 1
+        if day_row >= nrows:
+            continue
+        day_cells = []
+        for c in range(ncols):
+            d = parse_day_header(df.iat[day_row, c], month_start)
+            if d is not None:
+                day_cells.append((c, d))
+        if not day_cells:
+            continue
+
+        # Locate the following row labels in the employee block.
+        label_rows = {}
+        summary_text = ""
+        for rr in range(r + 1, min(r + 13, nrows)):
+            label = clean(df.iat[rr, code_col]).lower() if code_col < ncols else ""
+            if label in LABELS:
+                label_rows[label] = rr
+            # Summary is a single cell containing Total Present / Total Absent.
+            for cc in range(ncols):
+                txt = clean(df.iat[rr, cc])
+                if "Total Present" in txt and "Total Absent" in txt:
+                    summary_text = txt
+        if "status" not in label_rows:
+            continue
+
+        def get_cell(label, col):
+            rr = label_rows.get(label)
+            return df.iat[rr, col] if rr is not None and col < ncols else None
+
+        employee_rows = []
+        for col, day in day_cells:
+            status = clean(get_cell("status", col)).upper()
+            if not status:
+                continue
+            shift = clean(get_cell("shift", col))
+            in_time = clean(get_cell("in time", col))
+            out_time = clean(get_cell("out time", col))
+            # Recalculate against the displayed shift and actual punch times.
+            # The workbook's Late By / Early By values may use another shift rule.
+            late, early = calculate_shift_deviations(shift, in_time, out_time, status)
+            work = calculate_working_minutes(in_time, out_time)
+            expected = calculate_expected_minutes(shift, status)
+            ot = parse_duration(get_cell("total ot", col))
+            employee_rows.append({
+                "Date": day, "Day": day.strftime("%a"),
+                "Employee Code": code, "Employee Name": name,
+                "Shift": shift, "Status": status,
+                "In Time": in_time, "Out Time": out_time,
+                "Late By (min)": late, "Early By (min)": early,
+                "Working Minutes": work, "Expected Working Minutes": expected, "Overtime Minutes": ot,
+                "Late By": fmt_minutes(late), "Early By": fmt_minutes(early),
+                "Working Time": fmt_minutes(work), "Expected Working Time": fmt_minutes(expected), "Overtime": fmt_minutes(ot),
+                "Source Sheet": sheet_name
+            })
+        if employee_rows:
+            records.extend(employee_rows)
+            summaries.append({"Employee Code": code, "Employee Name": name,
+                              "Summary Text": summary_text, "Source Sheet": sheet_name})
+    return records, summaries
+
+def load_workbook(upload):
+    xls = pd.ExcelFile(upload)
+    all_records, all_summaries = [], []
+    for sheet in xls.sheet_names:
+        raw = pd.read_excel(xls, sheet_name=sheet, header=None, dtype=object)
+        recs, sums = parse_sheet(raw, sheet)
+        all_records.extend(recs)
+        all_summaries.extend(sums)
+    if not all_records:
+        raise ValueError("No employee attendance blocks were detected. Please upload the Monthly Detailed Attendance Report Excel format.")
+    data = pd.DataFrame(all_records)
+    data["Date"] = pd.to_datetime(data["Date"])
+    data = data.drop_duplicates(subset=["Employee Code", "Date"], keep="last")
+    return data, pd.DataFrame(all_summaries)
+
+def metric_count(df, status):
+    return int(df["Status"].isin(status).sum())
+
+st.title("🕒 Attendance Analysis Dashboard")
+st.caption("Upload the Monthly Detailed Attendance Report Excel file to analyse attendance, shift-wise late entry, early exit and working hours.")
+
+upload = st.file_uploader("Upload attendance Excel file", type=["xlsx", "xls"])
+if not upload:
+    st.info("Upload your attendance workbook to generate the dashboard and employee-wise report.")
     st.stop()
+
 try:
-    data = read_file(upload)
-except Exception as exc:
-    st.error("Could not read report. The server is still running.")
-    st.code(str(exc), language="text")
+    data, source_summaries = load_workbook(upload)
+except Exception as e:
+    st.error(f"Could not read the attendance workbook: {e}")
     st.stop()
 
+# Filters
 with st.sidebar:
     st.header("Filters")
-    interactive = st.checkbox("Interactive tables and charts", value=False,
-                              help="Optional: enables Arrow-based dataframes and charts. Leave off if your Python process exits unexpectedly.")
-    if not interactive:
-        st.caption("Compatibility mode: paginated HTML tables, no Arrow rendering.")
-    mn,mx = data["Date"].min().date(),data["Date"].max().date()
-    dates = st.date_input("Date range",value=(mn,mx),min_value=mn,max_value=mx)
-    employees = data[["Employee Code","Employee Name"]].drop_duplicates().sort_values(["Employee Name","Employee Code"])
-    labels = dict(zip(employees["Employee Code"],employees["Employee Name"]+" ("+employees["Employee Code"]+")"))
-    codes = st.multiselect("Employees",list(labels),default=list(labels),format_func=labels.get)
-    statuses = sorted(data["Status"].unique())
-    selected = st.multiselect("Status",statuses,default=statuses)
-    late = st.number_input("Late entry threshold (minutes)",0,180,0)
-    early = st.number_input("Early exit threshold (minutes)",0,180,0)
-    tolerance = st.number_input("Duration discrepancy threshold (minutes)",0,120,1)
-    st.caption("Records exceeding each threshold are counted; their full deviations are summed. A zero threshold flags any positive deviation.")
+    date_min, date_max = data["Date"].min().date(), data["Date"].max().date()
+    date_range = st.date_input("Date range", value=(date_min, date_max), min_value=date_min, max_value=date_max)
+    employee_options = sorted(data["Employee Name"].fillna("").unique().tolist())
+    selected_employees = st.multiselect("Employees", employee_options, default=employee_options)
+    status_options = sorted(data["Status"].unique().tolist())
+    selected_status = st.multiselect("Status", status_options, default=status_options)
+    late_threshold = st.number_input("Late entry threshold (minutes)", min_value=0, max_value=180, value=0)
+    early_threshold = st.number_input("Early exit threshold (minutes)", min_value=0, max_value=180, value=0)
 
-filtered = data[data["Employee Code"].isin(codes)&data["Status"].isin(selected)]
-if len(dates)==2:
-    filtered=filtered[filtered["Date"].dt.date.between(dates[0],dates[1])]
-elif len(dates)==1:
-    filtered=filtered[filtered["Date"].dt.date==dates[0]]
-filtered = apply_thresholds(filtered,late,early,tolerance)
-if filtered.empty:
-    st.warning("No attendance records match the filters.")
-    st.stop()
+filtered = data.copy()
+if isinstance(date_range, tuple) and len(date_range) == 2:
+    filtered = filtered[(filtered["Date"].dt.date >= date_range[0]) & (filtered["Date"].dt.date <= date_range[1])]
+if selected_employees:
+    filtered = filtered[filtered["Employee Name"].isin(selected_employees)]
+else:
+    filtered = filtered.iloc[0:0]
+if selected_status:
+    filtered = filtered[filtered["Status"].isin(selected_status)]
+else:
+    filtered = filtered.iloc[0:0]
 
-summary = summarize(filtered)
-employees_summary = employee_summary(filtered)
-overview, employee, audit = st.tabs(["Overall dashboard","Individual employee","Attendance audit"])
-with overview:
-    st.subheader("Overall summary")
-    metrics({"Employees":filtered["Employee Code"].nunique(),**summary},["Employees","Records",*STATUS_KEYS])
-    metrics(summary,TIME_KEYS)
-    st.caption("Comparable difference is summed only for days with both actual and Excel durations. Unknown durations are excluded from actual totals.")
-    left,right=st.columns(2)
-    with left:
-        st.subheader("Attendance status")
-        counts = filtered["Status"].value_counts()
-        if interactive:
-            st.bar_chart(counts)
-        else:
-            for status, count in counts.items():
-                st.progress(float(count/len(filtered)), text=f"{status}: {count:,} records")
-    with right:
-        st.subheader("Working time comparison (hours)")
-        work = filtered.groupby("Employee Code")[["Working Seconds","Excel Working Seconds"]].sum(min_count=1)/3600
-        work = work.rename(columns={"Working Seconds":"Actual","Excel Working Seconds":"Excel"})
-        if interactive:
-            st.bar_chart(work)
-        else:
-            safe_table(work.round(2).reset_index(), "work_hours")
-    st.subheader("Employee-wise summary")
-    safe_table(employees_summary,"employee_summary")
-    st.download_button("Download employee summary CSV",csv_bytes(employees_summary),"employee_attendance_summary.csv","text/csv")
+# Count statuses, treating P as present and WO as weekly off.
+present = metric_count(filtered, {"P", "PRESENT"})
+half_present = metric_count(filtered, {"½P", "1/2P", "HP"})
+absent = metric_count(filtered, {"A", "ABSENT"})
+weekly_off = metric_count(filtered, {"WO", "WOA", "WOP"})
+weekly_off_present = metric_count(filtered, {"WOP"})
+leave = metric_count(filtered, {"L", "LEAVE", "CL", "SL", "EL"})
+holiday = metric_count(filtered, {"H", "HO", "HOLIDAY"})
+late_df = filtered[(filtered["Status"].isin(["P", "PRESENT"])) & (filtered["Late By (min)"] > late_threshold)]
+early_df = filtered[(filtered["Status"].isin(["P", "PRESENT"])) & (filtered["Early By (min)"] > early_threshold)]
+working_minutes = filtered["Working Minutes"].sum()
+late_minutes = int(late_df["Late By (min)"].sum())
+early_minutes = int(early_df["Early By (min)"].sum())
+total_days = len(filtered)
+unique_employees = filtered["Employee Code"].nunique()
 
-with employee:
-    st.subheader("Employee attendance record")
-    choices = list(dict.fromkeys(filtered.sort_values("Employee Name")["Employee Code"]))
-    code = st.selectbox("Select employee",choices,format_func=labels.get)
-    individual = filtered[filtered["Employee Code"]==code]
-    individual_summary=summarize(individual)
-    metrics(individual_summary,STATUS_KEYS)
-    metrics(individual_summary,TIME_KEYS)
-    st.subheader("Daily attendance")
-    st.caption("Red: late entry. Orange: early exit. Yellow: discrepancy or review required. N/A means the calculation could not be made or does not apply.")
-    individual_view=render_daily(individual,"individual")
-    st.download_button("Download selected employee daily CSV",csv_bytes(individual_view),f"employee_{code}_attendance.csv","text/csv")
-    st.download_button("Download selected employee summary CSV",csv_bytes(employee_summary(individual)),f"employee_{code}_summary.csv","text/csv")
-
-with audit:
-    late_tab,early_tab,delta_tab,review_tab,all_tab=st.tabs(["Late entries","Early exits","Duration discrepancies","Review / missing punches","Daily register"])
-    for i,(tab,subset) in enumerate([(late_tab,filtered[filtered["Late Record"]]),
-                       (early_tab,filtered[filtered["Early Record"]]),
-                       (delta_tab,filtered[filtered["Duration Discrepancy"]]),
-                       (review_tab,filtered[filtered["Review"].ne("")]),
-                       (all_tab,filtered)]):
-        with tab:
-            st.caption(f"{len(subset):,} records")
-            if subset.empty:
-                st.info("No matching records.")
-            else:
-                render_daily(subset, f"audit_{i}")
-    st.download_button("Download daily attendance CSV",csv_bytes(daily_view(filtered)),"daily_attendance_analysis.csv","text/csv")
-    st.download_button("Download discrepancy CSV",csv_bytes(daily_view(filtered[filtered["Duration Discrepancy"]])),"duration_discrepancies.csv","text/csv")
-    st.download_button("Download review CSV",csv_bytes(daily_view(filtered[filtered["Review"].ne("")])),"attendance_review.csv","text/csv")
+st.subheader("Overall summary")
+cols = st.columns(5)
+for col, label, value in [
+    (cols[0], "Employees", unique_employees),
+    (cols[1], "Full present days", present),
+    (cols[2], "Absent days", absent),
+    (cols[3], "Weekly offs", weekly_off),
+    (cols[4], "Leave / holidays", leave + holiday),
+]:
+    col.metric(label, f"{value:,}")
+cols2 = st.columns(4)
+cols2[0].metric("Half-present days", half_present)
+cols2[1].metric("Weekly-off present", weekly_off_present)
+cols2[2].metric("Total working time", fmt_minutes(working_minutes))
+cols2[3].metric("Late entry records", len(late_df))
+#
+cols3 = st.columns(3)
+cols3[0].metric("Total late time", fmt_minutes(late_minutes))
+cols3[1].metric("Early exit records", len(early_df))
+cols3[2].metric("Total early-exit time", fmt_minutes(early_minutes))
+cols4 = st.columns(3)
+cols4[0].metric("Overtime", fmt_minutes(int(filtered["Overtime Minutes"].sum())))
+cols4[1].metric("Attendance records", total_days)
+cols4[2].metric("Total expected working time", fmt_minutes(filtered["Expected Working Minutes"].sum()))
 
 st.divider()
-st.caption("Calculation notes: actual working time = exit minus entry; late/early are independently calculated from the displayed fixed shift. The Excel status and overtime remain source values. Extra after shift is not approved overtime. The report uses 00:00 as a missing-punch marker; exact midnight punches cannot be distinguished from missing data. Overnight shifts are aligned to their displayed boundaries. Ambiguous punch order and flexible/unknown shifts are flagged rather than guessed.")
+left, right = st.columns(2)
+with left:
+    st.subheader("Attendance status distribution")
+    status_counts = filtered["Status"].value_counts().rename_axis("Status").reset_index(name="Days")
+    if not status_counts.empty:
+        st.bar_chart(status_counts.set_index("Status"))
+with right:
+    st.subheader("Employee-wise working time")
+    emp_work = filtered.groupby(["Employee Code", "Employee Name"], dropna=False)[["Working Minutes", "Expected Working Minutes"]].sum().reset_index()
+    emp_work["Working Time"] = emp_work["Working Minutes"].apply(fmt_minutes)
+    emp_work["Expected Working Time"] = emp_work["Expected Working Minutes"].apply(fmt_minutes)
+    st.dataframe(emp_work[["Employee Code", "Employee Name", "Working Time", "Expected Working Time"]].sort_values("Employee Name"), use_container_width=True, hide_index=True)
+
+st.divider()
+st.subheader("Employee-wise summary")
+emp_summary = filtered.groupby(["Employee Code", "Employee Name"], dropna=False).agg(
+    Present=("Status", lambda x: x.isin(["P", "PRESENT"]).sum()),
+    Half_Present=("Status", lambda x: x.isin(["½P", "1/2P", "HP"]).sum()),
+    Absent=("Status", lambda x: x.isin(["A", "ABSENT"]).sum()),
+    Weekly_Off=("Status", lambda x: x.isin(["WO", "WOA", "WOP"]).sum()),
+    Weekly_Off_Present=("Status", lambda x: x.isin(["WOP"]).sum()),
+    Leave=("Status", lambda x: x.isin(["L", "LEAVE", "CL", "SL", "EL"]).sum()),
+    Holiday=("Status", lambda x: x.isin(["H", "HO", "HOLIDAY"]).sum()),
+    Late_Records=("Late By (min)", lambda x: int((x > late_threshold).sum())),
+    Late_Minutes=("Late By (min)", "sum"),
+    Early_Exit_Records=("Early By (min)", lambda x: int((x > early_threshold).sum())),
+    Early_Minutes=("Early By (min)", "sum"),
+    Working_Minutes=("Working Minutes", "sum"),
+    Expected_Working_Minutes=("Expected Working Minutes", "sum"),
+    Overtime_Minutes=("Overtime Minutes", "sum"),
+    Days=("Date", "count")
+).reset_index()
+for c in ["Late_Minutes", "Early_Minutes", "Working_Minutes", "Expected_Working_Minutes", "Overtime_Minutes"]:
+    emp_summary[c.replace("_Minutes", "_Time")] = emp_summary[c].apply(fmt_minutes)
+emp_summary = emp_summary.rename(columns={"Weekly_Off":"Weekly Off", "Half_Present":"Half Present",
+    "Weekly_Off_Present":"Weekly Off Present", "Late_Records":"Late Records",
+    "Late_Time":"Total Late", "Early_Exit_Records":"Early Exit Records", "Early_Time":"Total Early Exit",
+    "Working_Time":"Total Working Time", "Expected_Working_Time":"Total Expected Working Time", "Overtime_Time":"Total Overtime"})
+show_cols = ["Employee Code","Employee Name","Present","Half Present","Absent","Weekly Off","Weekly Off Present","Leave","Holiday",
+             "Late Records","Total Late","Early Exit Records","Total Early Exit","Total Working Time","Total Expected Working Time","Total Overtime"]
+st.dataframe(emp_summary[show_cols].sort_values("Employee Name"), use_container_width=True, hide_index=True)
+
+st.divider()
+st.subheader("Individual employee attendance record")
+st.caption("Select one employee to view their own attendance totals and every date's shift, punch-in, punch-out, late entry, early exit and working time.")
+employee_choices = filtered[["Employee Code", "Employee Name"]].drop_duplicates().sort_values("Employee Name")
+if not employee_choices.empty:
+    employee_labels = {
+        f"{row['Employee Name']} ({row['Employee Code']})": row["Employee Code"]
+        for _, row in employee_choices.iterrows()
+    }
+    chosen_label = st.selectbox("Select employee", list(employee_labels.keys()), key="individual_employee")
+    chosen_code = employee_labels[chosen_label]
+    one_emp = filtered[filtered["Employee Code"] == chosen_code].copy()
+    emp_present = int(one_emp["Status"].isin(["P", "PRESENT"]).sum())
+    emp_half = int(one_emp["Status"].isin(["½P", "1/2P", "HP"]).sum())
+    emp_absent = int(one_emp["Status"].isin(["A", "ABSENT"]).sum())
+    emp_wo = int(one_emp["Status"].isin(["WO", "WOA", "WOP"]).sum())
+    emp_leave = int(one_emp["Status"].isin(["L", "LEAVE", "CL", "SL", "EL"]).sum())
+    emp_late = one_emp[(one_emp["Status"].isin(["P", "PRESENT"])) & (one_emp["Late By (min)"] > late_threshold)]
+    emp_early = one_emp[(one_emp["Status"].isin(["P", "PRESENT"])) & (one_emp["Early By (min)"] > early_threshold)]
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Present", emp_present)
+    m2.metric("Half present", emp_half)
+    m3.metric("Absent", emp_absent)
+    m4.metric("Weekly off", emp_wo)
+    m5.metric("Leave", emp_leave)
+    m6, m7, m8, m9 = st.columns(4)
+    m6.metric("Total working time", fmt_minutes(one_emp["Working Minutes"].sum()))
+    m7.metric("Late entries", len(emp_late))
+    m8.metric("Total late time", fmt_minutes(int(emp_late["Late By (min)"].sum())))
+    m9.metric("Early exits", len(emp_early))
+    m10, m11, m12 = st.columns(3)
+    m10.metric("Total early-exit time", fmt_minutes(int(emp_early["Early By (min)"].sum())))
+    m11.metric("Total overtime", fmt_minutes(int(one_emp["Overtime Minutes"].sum())))
+    m12.metric("Total expected working time", fmt_minutes(one_emp["Expected Working Minutes"].sum()))
+    individual_view = one_emp.copy()
+    individual_view["Date"] = individual_view["Date"].dt.strftime("%d-%b-%Y")
+    st.dataframe(individual_view[["Date","Day","Shift","Status","In Time","Out Time",
+                                  "Late By","Early By","Working Time","Expected Working Time","Overtime"]].sort_values("Date"),
+                 use_container_width=True, hide_index=True)
+else:
+    st.info("No employee records match the selected filters.")
+
+st.divider()
+tab1, tab2, tab3 = st.tabs(["Late entry details", "Early exit details", "Daily attendance register"])
+with tab1:
+    st.caption("Late entry is taken from the workbook's 'Late By' row, which is calculated against the shift assigned for that date.")
+    late_view = late_df.copy()
+    late_view["Date"] = late_view["Date"].dt.strftime("%d-%b-%Y")
+    st.dataframe(late_view[["Date","Day","Employee Code","Employee Name","Shift","In Time","Late By","Status"]].sort_values(["Date","Employee Name"]), use_container_width=True, hide_index=True)
+with tab2:
+    st.caption("Early exit is taken from the workbook's 'Early By' row, matched to the assigned shift.")
+    early_view = early_df.copy()
+    early_view["Date"] = early_view["Date"].dt.strftime("%d-%b-%Y")
+    st.dataframe(early_view[["Date","Day","Employee Code","Employee Name","Shift","Out Time","Early By","Status"]].sort_values(["Date","Employee Name"]), use_container_width=True, hide_index=True)
+with tab3:
+    daily = filtered.copy()
+    daily["Date"] = daily["Date"].dt.strftime("%d-%b-%Y")
+    st.dataframe(daily[["Date","Day","Employee Code","Employee Name","Shift","Status","In Time","Out Time",
+                        "Late By","Early By","Working Time","Expected Working Time","Overtime"]].sort_values(["Date","Employee Name"]),
+                 use_container_width=True, hide_index=True)
+
+st.divider()
+st.subheader("Download reports")
+csv = filtered.copy()
+csv["Date"] = csv["Date"].dt.strftime("%Y-%m-%d")
+st.download_button("Download daily attendance CSV", csv.to_csv(index=False).encode("utf-8-sig"),
+                   "daily_attendance_analysis.csv", "text/csv")
+summary_csv = emp_summary[show_cols].to_csv(index=False).encode("utf-8-sig")
+st.download_button("Download employee summary CSV", summary_csv, "employee_attendance_summary.csv", "text/csv")
+
+st.info("Important: Working time is calculated from actual punches without break deductions. Expected working time uses assigned shifts, excluding weekly offs, leave and holidays. Late entry and early exit use displayed shift boundaries; overtime and status codes are preserved from the workbook.")
